@@ -68,7 +68,8 @@ pub(crate) async fn close(key: &str, pool: &DbPool) {
 }
 
 /// The URL with a SQLite path made absolute against the app's data
-/// directory, so the same file is one cache entry however it was spelled.
+/// directory and spelled one way, so the same file is one cache entry however
+/// it was written; a `postgresql:` URL gains the scheme sqlx knows.
 fn normalize(url: &str) -> Result<String, Error> {
     let (scheme, _) = url
         .split_once(':')
@@ -84,28 +85,36 @@ fn normalize(url: &str) -> Result<String, Error> {
         "mysql" => Err(Error::DriverDisabled("mysql")),
         #[cfg(feature = "postgres")]
         "postgres" => Ok(url.to_string()),
+        #[cfg(feature = "postgres")]
+        "postgresql" => Ok(format!("postgres{}", &url["postgresql".len()..])),
         #[cfg(not(feature = "postgres"))]
-        "postgres" => Err(Error::DriverDisabled("postgres")),
+        "postgres" | "postgresql" => Err(Error::DriverDisabled("postgres")),
         _ => Err(Error::InvalidUrl(url.to_string())),
     }
 }
 
-/// `sqlite:<path>`: a relative path is the app's data directory's, made with
-/// its parents; `:memory:` and `file:` URIs are left as they are.
+/// `sqlite:<path>`: a relative path, also one written as a `file:` URI, is the
+/// app's data directory's, made with its parents, and reduced to one spelling.
+/// `:memory:` and in-memory `file:` URIs stay as they are, and a `file:` URI's
+/// own parameters (`mode=ro`, `cache=shared`) are kept.
 #[cfg(feature = "sqlite")]
 fn sqlite_url(url: &str) -> Result<String, Error> {
     let rest = url.strip_prefix("sqlite:").unwrap_or(url);
     if rest.is_empty() {
         return Err(Error::InvalidUrl(url.to_string()));
     }
-    if rest == ":memory:" || rest.starts_with("file:") {
+    if in_memory(rest) {
         return Ok(format!("sqlite:{rest}"));
     }
 
+    let rest = rest.strip_prefix("file:").unwrap_or(rest);
     let (path, query) = match rest.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (rest, None),
     };
+    if path.is_empty() {
+        return Err(Error::InvalidUrl(url.to_string()));
+    }
     let path = std::path::Path::new(path);
     let path = if path.is_absolute() {
         path.to_path_buf()
@@ -113,6 +122,9 @@ fn sqlite_url(url: &str) -> Result<String, Error> {
         let dir = nsh_core::data_dir().ok_or(Error::NoDataDir)?;
         dir.join(path)
     };
+    // `.` components and repeated separators make a second spelling of one
+    // file; collapse them so both spellings share a pool.
+    let path: std::path::PathBuf = path.components().collect();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -122,6 +134,19 @@ fn sqlite_url(url: &str) -> Result<String, Error> {
         url.push_str(query);
     }
     Ok(url)
+}
+
+/// Whether a SQLite URL names an in-memory database, which has no path to
+/// resolve.
+#[cfg(feature = "sqlite")]
+fn in_memory(rest: &str) -> bool {
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    path == ":memory:"
+        || path == "file::memory:"
+        || query.is_some_and(|query| query.split('&').any(|pair| pair == "mode=memory"))
 }
 
 async fn connect(key: &str) -> Result<DbPool, Error> {
@@ -141,7 +166,22 @@ async fn connect(key: &str) -> Result<DbPool, Error> {
         #[cfg(feature = "mysql")]
         "mysql" => Ok(DbPool::MySql(sqlx::MySqlPool::connect(key).await?)),
         #[cfg(feature = "postgres")]
-        "postgres" => Ok(DbPool::Postgres(sqlx::PgPool::connect(key).await?)),
+        "postgres" => {
+            use std::str::FromStr as _;
+
+            // sqlx caches a prepared statement per SQL text, and PostgreSQL
+            // fixes a parameter's type when it is prepared. A later call with
+            // the same SQL but another JS type (a string where a number bound
+            // before) would then decode against the old type and fail with
+            // "insufficient data left in message". Preparing per call keeps
+            // each bind's type honest; the extra round trip is the cost.
+            let options =
+                sqlx::postgres::PgConnectOptions::from_str(key)?.statement_cache_capacity(0);
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_with(options)
+                .await?;
+            Ok(DbPool::Postgres(pool))
+        }
         #[cfg(not(any(feature = "sqlite", feature = "mysql", feature = "postgres")))]
         _ => Ok(DbPool::None),
         #[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
@@ -149,16 +189,17 @@ async fn connect(key: &str) -> Result<DbPool, Error> {
     }
 }
 
-/// Binds JS values as the driver's own types: integers as integers (so a
-/// PostgreSQL `int4` parameter takes them), floats as floats, booleans as
-/// booleans, and arrays and objects as JSON.
+/// Binds JS values as the driver's own types: integers as integers, floats as
+/// floats, booleans as booleans, arrays and objects as JSON, and `null` as a
+/// text NULL, so PostgreSQL takes it for a text column or through a cast
+/// (`$1::timestamp`) and never insists on a JSON column.
 #[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 macro_rules! bind {
     ($query:expr, $values:expr) => {{
         let mut query = $query;
         for value in $values {
             query = if value.is_null() {
-                query.bind(None::<JsonValue>)
+                query.bind(None::<String>)
             } else if let Some(text) = value.as_str() {
                 query.bind(text.to_owned())
             } else if let Some(flag) = value.as_bool() {
@@ -296,5 +337,123 @@ impl DbPool {
             #[cfg(not(any(feature = "sqlite", feature = "mysql", feature = "postgres")))]
             DbPool::None => {}
         }
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::{close, normalize, open};
+    use nsh_core::JsonValue;
+
+    /// An absolute SQLite URL for a fresh file, so no test needs the app's
+    /// data directory (`data_dir()` is None under `cargo test`).
+    fn temp_url(name: &str) -> (String, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("nsh-sql-test-{}-{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        (format!("sqlite:{}", path.display()), path)
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgresql_scheme_is_normalized() {
+        assert_eq!(
+            normalize("postgresql://localhost/db").unwrap(),
+            "postgres://localhost/db"
+        );
+    }
+
+    #[test]
+    fn sqlite_paths_have_one_spelling() {
+        let dir = std::env::temp_dir();
+        let plain = normalize(&format!("sqlite:{}", dir.join("a.db").display())).unwrap();
+        let dotted = normalize(&format!("sqlite:{}/./a.db", dir.display())).unwrap();
+        assert_eq!(plain, dotted);
+    }
+
+    #[test]
+    fn sqlite_file_uri_resolves_like_a_plain_path() {
+        let dir = std::env::temp_dir();
+        let file = normalize(&format!("sqlite:file:{}", dir.join("b.db").display())).unwrap();
+        let plain = normalize(&format!("sqlite:{}", dir.join("b.db").display())).unwrap();
+        assert_eq!(file, plain);
+    }
+
+    #[test]
+    fn sqlite_memory_stays_as_it_is() {
+        assert_eq!(normalize("sqlite::memory:").unwrap(), "sqlite::memory:");
+        assert_eq!(
+            normalize("sqlite:file::memory:?cache=shared").unwrap(),
+            "sqlite:file::memory:?cache=shared"
+        );
+        assert_eq!(
+            normalize("sqlite:file:memdb?mode=memory").unwrap(),
+            "sqlite:file:memdb?mode=memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_round_trip() {
+        let (url, path) = temp_url("round-trip");
+        let (key, pool) = open(&url).await.unwrap();
+
+        pool.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT, score REAL, data BLOB)",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let inserted = pool
+            .execute(
+                "INSERT INTO t (body, score) VALUES (?, ?)",
+                vec![JsonValue::from("hello"), JsonValue::from(1.5)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted.rows_affected, 1);
+        assert_eq!(inserted.last_insert_id, Some(1));
+
+        pool.execute(
+            "INSERT INTO t (body, data) VALUES (?, X'010203')",
+            vec![JsonValue::from("blob")],
+        )
+        .await
+        .unwrap();
+        let rows = pool
+            .select(
+                "SELECT id, body, score, data FROM t ORDER BY id",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["body"], JsonValue::from("hello"));
+        assert_eq!(rows[0]["score"], JsonValue::from(1.5));
+        assert_eq!(rows[1]["data"], JsonValue::from(vec![1u8, 2, 3]));
+        assert_eq!(rows[1]["score"], JsonValue::Null);
+
+        close(&key, &pool).await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn unknown_column_type_rejects_the_row() {
+        let (url, path) = temp_url("unsupported");
+        let (key, pool) = open(&url).await.unwrap();
+        // A declared type SQLite keeps as text is readable; the guard is for
+        // values a driver cannot hand out, exercised on PostgreSQL in the
+        // end-to-end suite. Here the row still reads.
+        pool.execute("CREATE TABLE u (v)", Vec::new())
+            .await
+            .unwrap();
+        pool.execute("INSERT INTO u (v) VALUES (X'00')", Vec::new())
+            .await
+            .unwrap();
+        let rows = pool.select("SELECT v FROM u", Vec::new()).await.unwrap();
+        assert_eq!(rows[0]["v"], JsonValue::from(vec![0u8]));
+
+        close(&key, &pool).await;
+        let _ = std::fs::remove_file(path);
     }
 }

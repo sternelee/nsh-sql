@@ -9,8 +9,11 @@ use crate::error::Error;
 
 /// One PostgreSQL column value as JSON.
 ///
-/// Types this crate has no reading for (arrays, ranges, `MONEY`, `INTERVAL`)
-/// fall back to their text, which is at least something the app can show.
+/// Types this crate has no reading for come in two shapes: enums and domains
+/// travel as text, so they fall back to a string, while arrays, ranges,
+/// `INTERVAL`, `MONEY`, `INET`, geometry and time-with-zone hold binary that
+/// is not UTF-8 text. Reading those unchecked would hand JS a NUL-filled
+/// string, so they fail the row instead.
 pub(crate) fn to_json(value: PgValueRef<'_>, column: &str) -> Result<JsonValue, Error> {
     if value.is_null() {
         return Ok(JsonValue::Null);
@@ -54,9 +57,45 @@ pub(crate) fn to_json(value: PgValueRef<'_>, column: &str) -> Result<JsonValue, 
         "BYTEA" => owned
             .try_decode::<Vec<u8>>()
             .map(|bytes| decode::bytes(bytes.as_slice())),
-        // A type this crate has no reading for, an array or a range: its
-        // text is better than a failed row.
+        // An array (its name ends in `[]`) or a binary-only type: reading it
+        // as text would hand JS its bytes, so refuse the row.
+        _ if binary(&ty) => {
+            return Err(Error::decode(column, &ty, "unsupported column type"));
+        }
+        // An enum, a domain, or another type whose wire format is text.
         _ => owned.try_decode_unchecked::<String>().map(JsonValue::from),
     };
     decoded.map_err(|error| Error::decode(column, &ty, error))
+}
+
+/// Whether PostgreSQL sends `ty` as binary this crate cannot read as text.
+fn binary(ty: &str) -> bool {
+    ty.ends_with("[]")
+        || matches!(
+            ty,
+            "INTERVAL"
+                | "TIMETZ"
+                | "MONEY"
+                | "BIT"
+                | "VARBIT"
+                | "RECORD"
+                | "INET"
+                | "CIDR"
+                | "MACADDR"
+                | "MACADDR8"
+                | "JSONPATH"
+                | "POINT"
+                | "LSEG"
+                | "PATH"
+                | "BOX"
+                | "POLYGON"
+                | "LINE"
+                | "CIRCLE"
+                | "INT4RANGE"
+                | "INT8RANGE"
+                | "NUMRANGE"
+                | "TSRANGE"
+                | "TSTZRANGE"
+                | "DATERANGE"
+        )
 }

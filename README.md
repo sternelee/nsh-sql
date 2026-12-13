@@ -49,8 +49,11 @@ const db = await Database.load("sqlite:app.db");
 - `sqlite:<path>`: a relative path is under the app's data directory
   (`process.dataDir`, created as needed), an absolute path is used as is, and
   `sqlite::memory:` is an in-memory database. The file is created if missing.
+  A `file:` URI is resolved the same way (`sqlite:file:app.db` and
+  `sqlite:app.db` are one file), and its own parameters are kept
+  (`sqlite:app.db?mode=ro` opens read-only).
 - `mysql://user:…@host:3306/db`
-- `postgres://user:…@host:5432/db`
+- `postgres://user:…@host:5432/db`, or the `postgresql://` spelling
 
 A second `load` of the same URL, from anywhere in the app, returns the
 connection already open to it: one pool per URL, so two components do not open
@@ -70,22 +73,31 @@ const { rowsAffected, lastInsertId } = await db.execute(
 
 Runs a statement that returns no rows. `values` bind to its placeholders: `?`
 or `$1` for SQLite, `?` for MySQL, `$1` for PostgreSQL. A string binds as text,
-a number as an integer or a float, a boolean as such, `null` as `NULL`, and an
-array or object as JSON text. A failed statement rejects with the driver's own
-error message, such as `no such table: notes`.
+a number as an integer or a float, a boolean as such, `null` as a text NULL,
+and an array or object as JSON (SQLite and MySQL store it as
+JSON text; PostgreSQL sends `jsonb`). A failed statement rejects with the
+driver's own error message, such as `no such table: notes`.
 
-One statement per call: the driver prepares the query, so a `;`-separated pair
-of statements fails and each belongs in its own call.
+Keep one statement per call: SQLite runs every statement in the string, while
+MySQL and PostgreSQL prepare one and reject a `;`-separated pair.
 
-PostgreSQL infers each placeholder's type from the query and a JavaScript number
-binds as a 64-bit integer, so a column of another integer type needs a cast:
+PostgreSQL infers each placeholder's type from the bound value. A number binds
+as a 64-bit integer and a boolean as a boolean, which PostgreSQL assigns to the
+integer, float, `NUMERIC` and `BOOLEAN` column types as-is. A string binds as
+text, so it fills `TEXT`/`VARCHAR` directly and needs a cast for anything else:
 
 ```ts
-await db.execute("INSERT INTO notes (score) VALUES ($1::int)", [1]);
+await db.execute("INSERT INTO notes (at) VALUES ($1::timestamp)", ["2024-01-02 03:04:05"]);
 ```
 
-`lastInsertId` is the row an `INSERT` created, `null` where the database does
-not report one (PostgreSQL reports it only through `RETURNING`).
+A `null` value binds as text, so it fills a text column directly and other
+columns through a cast (`$1::timestamp`, `$1::uuid`).
+
+`lastInsertId` is the row the statement inserted, as the driver reports it for
+the connection that ran it. A statement that inserts nothing (`UPDATE`, DDL)
+returns `0` or the id of an earlier `INSERT` on that pooled connection, and
+PostgreSQL always returns `null` because it reports the id only through
+`RETURNING`.
 
 ### `select(query, values?)`
 
@@ -106,14 +118,17 @@ Values arrive as JSON:
 | `DECIMAL`, `NUMERIC`               | `number`, or its exact text when too big  |
 | `TEXT`, `CHAR`, `VARCHAR`          | `string`                                  |
 | `BOOLEAN`                          | `boolean`                                 |
-| `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` | ISO 8601 text                        |
+| `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` | text, formatted by the driver     |
 | `JSON`, `JSONB`                    | the parsed value                          |
 | `BLOB`, `BYTEA`                    | `number[]`, one per byte                  |
 | `NULL`                             | `null`                                    |
-| anything else                      | its text                                  |
+| enums, domains                     | their text                                |
 
 A column that cannot be read fails the whole `select` rather than turning into
-`null`, so a bad row is never mistaken for a null one.
+`null`, so a bad row is never mistaken for a null one. PostgreSQL arrays,
+ranges, `INTERVAL`, `MONEY`, `INET`/`CIDR`, geometry and `TIMETZ` are not read:
+asking for one rejects with the column name instead of returning its bytes as a
+string.
 
 ### `close()`
 
@@ -156,13 +171,17 @@ The API is the plugin's, with three differences:
   plugin.
 
 SQLite behavior carries over: one connection per URL, the same value mapping
-(blobs as byte arrays, dates as ISO text), and the driver's own error messages.
+(blobs as byte arrays, dates as text), and the driver's own error messages.
+PostgreSQL arrays and other binary-only types reject instead of decoding, which
+the plugin likewise does not support.
 
 ## Development
 
 ```sh
 cargo check --features sqlite
 cargo check --features "sqlite mysql postgres"
+cargo test --features sqlite
+cargo test --features "sqlite mysql postgres"
 cargo clippy --features "sqlite mysql postgres" --all-targets -- -D warnings
 cargo check --target wasm32-unknown-unknown
 ```

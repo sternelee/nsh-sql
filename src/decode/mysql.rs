@@ -15,7 +15,7 @@ pub(crate) fn to_json(value: MySqlValueRef<'_>, column: &str) -> Result<JsonValu
     let ty = value.type_info().name().to_string();
     let owned = ValueRef::to_owned(&value);
     let decoded = match ty.as_str() {
-        "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" => {
+        "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET" => {
             owned.try_decode::<String>().map(JsonValue::from)
         }
         "FLOAT" => owned
@@ -45,7 +45,7 @@ pub(crate) fn to_json(value: MySqlValueRef<'_>, column: &str) -> Result<JsonValu
             .try_decode::<rust_decimal::Decimal>()
             .map(decode::decimal),
         "BINARY" | "VARBINARY" | "BIT" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB"
-        | "GEOMETRY" | "SET" => owned
+        | "GEOMETRY" => owned
             .try_decode::<Vec<u8>>()
             .map(|bytes| decode::bytes(bytes.as_slice())),
         // A type this crate has no reading for: its text is better than a

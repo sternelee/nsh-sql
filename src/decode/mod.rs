@@ -31,7 +31,7 @@ pub(crate) fn float(value: f64) -> nsh_core::JsonValue {
 
 /// A decimal as a number, or, when it is too big or too precise for one, as
 /// its exact text.
-#[allow(dead_code)]
+#[cfg(any(feature = "mysql", feature = "postgres"))]
 pub(crate) fn decimal(value: rust_decimal::Decimal) -> nsh_core::JsonValue {
     use rust_decimal::prelude::ToPrimitive as _;
 

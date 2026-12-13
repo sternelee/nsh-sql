@@ -14,8 +14,10 @@ use nsh_core::element::codes;
 pub(crate) struct ExecuteResult {
     /// How many rows the statement changed.
     pub rows_affected: u64,
-    /// The row id an `INSERT` inserted, where the database reports one.
-    /// PostgreSQL reports it only through `RETURNING`, so it is `null` there.
+    /// The row id the statement inserted, as the driver reports it for the
+    /// connection that ran it: a statement that inserts nothing returns `0` or
+    /// the id of an earlier `INSERT` on the same pooled connection. PostgreSQL
+    /// reports it only through `RETURNING`, so it is `null` there.
     pub last_insert_id: Option<i64>,
 }
 
@@ -92,8 +94,9 @@ impl Database {
         }
     }
 
-    /// Closes the connection. Closing a connection somebody else still holds
-    /// only forgets it: they keep working, and a later `load` reconnects.
+    /// Closes the connection and forgets it, so a later `load` opens it again.
+    /// Every handle of that URL shares one pool, so after this a query on any
+    /// of them rejects; a query already running finishes first.
     pub(crate) async fn close(this: Instance<Database>) -> Result<bool, JsError> {
         #[cfg(not(target_arch = "wasm32"))]
         {

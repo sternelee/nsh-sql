@@ -143,3 +143,35 @@ fn redact(url: &str) -> String {
         None => url.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn credentials_are_masked() {
+        assert_eq!(
+            redact("postgres://user:hunter2@host/db"),
+            "postgres://user:***@host/db"
+        );
+        assert_eq!(
+            redact("postgres://user:hunter2@host/db?sslmode=require"),
+            "postgres://user:***@host/db?sslmode=require"
+        );
+        // The last `@` separates the authority; a credential may contain one.
+        assert_eq!(
+            redact("postgres://user:p@ss@host/db"),
+            "postgres://user:***@host/db"
+        );
+    }
+
+    #[test]
+    fn urls_without_credentials_stay() {
+        assert_eq!(redact("postgres://user@host/db"), "postgres://user@host/db");
+        assert_eq!(
+            redact("postgres://host/db?user=a@b"),
+            "postgres://host/db?user=a@b"
+        );
+        assert_eq!(redact("sqlite:app.db"), "sqlite:app.db");
+    }
+}
