@@ -38,11 +38,22 @@ lives outside the browser's sandbox.
 
 ## API
 
-### `Database.load(url)`
+### `Database`, `load`, `get`
 
 ```ts
-const db = await Database.load("sqlite:app.db");
+const pending = new Database("sqlite:app.db"); // a handle, not connected
+const loaded = await Database.load("sqlite:app.db"); // connects
+const same = Database.get("sqlite:app.db"); // a handle of a loaded database
 ```
+
+`db.path` is the connection string the handle was made with. A handle made by
+`new Database(path)` or `Database.get(path)` does not connect: its first query
+uses the pool `load` opened for that URL, and rejects with
+`database <url> is not loaded` when none was.
+
+`Database.load(url, options?)` opens the pool for `url`. `options.autoCreate`
+(default `true`) says whether a missing database is created; with `false`, a
+missing one rejects with `database <url> does not exist`.
 
 `url` is one of:
 
@@ -55,9 +66,9 @@ const db = await Database.load("sqlite:app.db");
 - `mysql://user:…@host:3306/db`
 - `postgres://user:…@host:5432/db`, or the `postgresql://` spelling
 
-A second `load` of the same URL, from anywhere in the app, returns the
-connection already open to it: one pool per URL, so two components do not open
-the same file twice. `close` closes that shared pool.
+Every handle of a URL runs its queries on the pool the latest `load` of that
+URL opened; a later `load` replaces it, and the old pool closes once its
+running queries end.
 
 `load` rejects with a `TypeError` for a URL it cannot read and with an
 `Error` carrying the database's own message when connecting fails.
@@ -130,14 +141,16 @@ ranges, `INTERVAL`, `MONEY`, `INET`/`CIDR`, geometry and `TIMETZ` are not read:
 asking for one rejects with the column name instead of returning its bytes as a
 string.
 
-### `close()`
+### `close(db?)`
 
 ```ts
-await db.close();
+await db.close(); // every pool
+await db.close("sqlite:app.db"); // one URL's pool
 ```
 
-Closes the connection and forgets it, so a later `load` opens it again. A query
-already running finishes; a later one on any holder of that URL rejects.
+Closes the pool `db` names, or every pool when no URL is given, as the plugin
+does. `close(url)` rejects when that URL is not loaded. A query already running
+finishes first; a handle of a closed URL rejects its next query.
 
 ## Errors
 
@@ -159,7 +172,10 @@ needed driver rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
 
 ## Coming from `tauri-plugin-sql`
 
-The API is the plugin's, with three differences:
+The class is the plugin's: `new Database(path)`, `Database.load(path, { autoCreate })`,
+`Database.get(path)`, `path`, `execute`, `select`, `close(db?)`, the same
+auto-create behavior (SQLite file, MySQL/PostgreSQL database), the same value
+mapping, camelCase fields and driver error messages. Three things differ:
 
 - **Install** is `nsh add nsh-sql --features sqlite` instead of adding the
   plugin to `Cargo.toml` and initializing it in Rust. There is no builder and no
@@ -167,13 +183,13 @@ The API is the plugin's, with three differences:
   bring a migration library.
 - **`select` is not generic**: it returns `unknown[]`, so cast the result to
   the row type. Rust cannot hand TypeScript a type parameter on a class method.
-- **Field names stay camelCase** (`rowsAffected`, `lastInsertId`), as in the
-  plugin.
+- **The import is named**: `import { Database } from "nsh-sql"` (nshm exports
+  are named), not a default import.
 
-SQLite behavior carries over: one connection per URL, the same value mapping
-(blobs as byte arrays, dates as text), and the driver's own error messages.
-PostgreSQL arrays and other binary-only types reject instead of decoding, which
-the plugin likewise does not support.
+SQLite behavior carries over: one pool per URL, the same value mapping (blobs
+as byte arrays, dates as text), and the driver's own error messages. PostgreSQL
+arrays and other binary-only types reject instead of decoding, which the plugin
+likewise does not support.
 
 ## Development
 

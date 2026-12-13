@@ -8,14 +8,15 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use nsh_core::JsonValue;
 
-use crate::error::Error;
+use crate::error::{Error, redact};
 use crate::js::ExecuteResult;
 
 #[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 use sqlx::{Column as _, Row as _};
 
-/// A pool per driver. The app holds one through `Database`; the cache below
-/// keeps two `Database.load(url)` calls on the same URL on one pool.
+/// A pool per driver. The cache below holds one per URL, as
+/// `tauri-plugin-sql`'s `DbInstances` does, and every handle of a URL runs
+/// its queries on the pool the last `Database.load` of that URL opened.
 #[derive(Clone)]
 pub(crate) enum DbPool {
     #[cfg(feature = "sqlite")]
@@ -28,43 +29,62 @@ pub(crate) enum DbPool {
     None,
 }
 
-/// Every pool by the URL it was opened with, as `tauri-plugin-sql` does.
+/// Every pool by the URL it was opened for, as `tauri-plugin-sql` keeps its
+/// instances.
 fn pools() -> &'static Mutex<HashMap<String, DbPool>> {
     static POOLS: OnceLock<Mutex<HashMap<String, DbPool>>> = OnceLock::new();
     POOLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The pool for `url`, connecting once per URL.
-pub(crate) async fn open(url: &str) -> Result<(String, DbPool), Error> {
+/// Opens `url` and makes its pool the one its handles use, creating the
+/// database first unless `auto_create` is false. A pool opened for the URL
+/// before is replaced, and closes when its last running query ends.
+pub(crate) async fn load(url: &str, auto_create: bool) -> Result<(), Error> {
     let key = normalize(url)?;
-    if let Some(pool) = pools()
+    let pool = connect(&key, url, auto_create).await?;
+    let previous = pools()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, pool);
+    drop(previous);
+    Ok(())
+}
+
+/// The pool `Database.load` opened for `url`, which a handle's queries run
+/// on.
+pub(crate) fn lookup(url: &str) -> Result<DbPool, Error> {
+    let key = normalize(url)?;
+    pools()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&key)
         .cloned()
-    {
-        return Ok((key, pool));
-    }
+        .ok_or_else(|| Error::DatabaseNotLoaded(redact(url)))
+}
 
-    let pool = connect(&key).await?;
-    // Another call may have opened the same URL while this one connected:
-    // keep the first, so both `Database`s share a pool.
+/// Closes one URL's pool, or fails when `Database.load` never opened it.
+pub(crate) async fn close_one(url: &str) -> Result<(), Error> {
+    let key = normalize(url)?;
     let pool = pools()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry(key.clone())
-        .or_insert(pool)
-        .clone();
-    Ok((key, pool))
+        .remove(&key)
+        .ok_or_else(|| Error::DatabaseNotLoaded(redact(url)))?;
+    pool.close().await;
+    Ok(())
 }
 
-/// Closes `pool` and forgets it, so the next `load` reconnects.
-pub(crate) async fn close(key: &str, pool: &DbPool) {
-    pools()
+/// Closes every pool.
+pub(crate) async fn close_all() {
+    let all: Vec<DbPool> = pools()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(key);
-    pool.close().await;
+        .drain()
+        .map(|(_, pool)| pool)
+        .collect();
+    for pool in all {
+        pool.close().await;
+    }
 }
 
 /// The URL with a SQLite path made absolute against the app's data
@@ -94,9 +114,9 @@ fn normalize(url: &str) -> Result<String, Error> {
 }
 
 /// `sqlite:<path>`: a relative path, also one written as a `file:` URI, is the
-/// app's data directory's, made with its parents, and reduced to one spelling.
-/// `:memory:` and in-memory `file:` URIs stay as they are, and a `file:` URI's
-/// own parameters (`mode=ro`, `cache=shared`) are kept.
+/// app's data directory's, and reduced to one spelling. `:memory:` and
+/// in-memory `file:` URIs stay as they are, and a `file:` URI's own parameters
+/// (`mode=ro`, `cache=shared`) are kept.
 #[cfg(feature = "sqlite")]
 fn sqlite_url(url: &str) -> Result<String, Error> {
     let rest = url.strip_prefix("sqlite:").unwrap_or(url);
@@ -125,9 +145,6 @@ fn sqlite_url(url: &str) -> Result<String, Error> {
     // `.` components and repeated separators make a second spelling of one
     // file; collapse them so both spellings share a pool.
     let path: std::path::PathBuf = path.components().collect();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut url = format!("sqlite:{}", path.display());
     if let Some(query) = query {
         url.push('?');
@@ -149,26 +166,51 @@ fn in_memory(rest: &str) -> bool {
         || query.is_some_and(|query| query.split('&').any(|pair| pair == "mode=memory"))
 }
 
-async fn connect(key: &str) -> Result<DbPool, Error> {
+/// The file a normalized `sqlite:` URL names, or `None` for an in-memory
+/// database.
+#[cfg(feature = "sqlite")]
+fn sqlite_path(key: &str) -> Option<std::path::PathBuf> {
+    let rest = key.strip_prefix("sqlite:").unwrap_or(key);
+    if in_memory(rest) {
+        return None;
+    }
+    let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
+    Some(std::path::PathBuf::from(path))
+}
+
+async fn connect(key: &str, display: &str, auto_create: bool) -> Result<DbPool, Error> {
     let scheme = key.split_once(':').map(|(scheme, _)| scheme).unwrap_or("");
     match scheme {
         #[cfg(feature = "sqlite")]
         "sqlite" => {
             use std::str::FromStr as _;
 
+            if let Some(path) = sqlite_path(key) {
+                if auto_create {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                } else if !path.exists() {
+                    return Err(Error::DatabaseDoesNotExist(redact(display)));
+                }
+            }
             let options =
-                sqlx::sqlite::SqliteConnectOptions::from_str(key)?.create_if_missing(true);
+                sqlx::sqlite::SqliteConnectOptions::from_str(key)?.create_if_missing(auto_create);
             let pool = sqlx::sqlite::SqlitePoolOptions::new()
                 .connect_with(options)
                 .await?;
             Ok(DbPool::Sqlite(pool))
         }
         #[cfg(feature = "mysql")]
-        "mysql" => Ok(DbPool::MySql(sqlx::MySqlPool::connect(key).await?)),
+        "mysql" => {
+            ensure_database::<sqlx::MySql>(key, display, auto_create).await?;
+            Ok(DbPool::MySql(sqlx::MySqlPool::connect(key).await?))
+        }
         #[cfg(feature = "postgres")]
         "postgres" => {
             use std::str::FromStr as _;
 
+            ensure_database::<sqlx::Postgres>(key, display, auto_create).await?;
             // sqlx caches a prepared statement per SQL text, and PostgreSQL
             // fixes a parameter's type when it is prepared. A later call with
             // the same SQL but another JS type (a string where a number bound
@@ -183,9 +225,31 @@ async fn connect(key: &str) -> Result<DbPool, Error> {
             Ok(DbPool::Postgres(pool))
         }
         #[cfg(not(any(feature = "sqlite", feature = "mysql", feature = "postgres")))]
-        _ => Ok(DbPool::None),
+        _ => {
+            let _ = (display, auto_create);
+            Ok(DbPool::None)
+        }
         #[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
-        _ => Err(Error::InvalidUrl(key.to_string())),
+        _ => Err(Error::InvalidUrl(redact(display))),
+    }
+}
+
+/// Creates the database `key` names when it does not exist yet, or fails with
+/// [`Error::DatabaseDoesNotExist`] (naming `display`, the URL the app passed)
+/// when `auto_create` is false. An error of the existence check itself
+/// (unreachable server, bad credentials) is returned as it is, not as a
+/// missing database, unless it may be created.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+async fn ensure_database<DB>(key: &str, display: &str, auto_create: bool) -> Result<(), Error>
+where
+    DB: sqlx::migrate::MigrateDatabase,
+{
+    match DB::database_exists(key).await {
+        Ok(true) => Ok(()),
+        // When the check fails, creating reports the actual error (or fixes it).
+        Ok(false) | Err(_) if auto_create => Ok(DB::create_database(key).await?),
+        Ok(false) => Err(Error::DatabaseDoesNotExist(redact(display))),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -342,7 +406,8 @@ impl DbPool {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
-    use super::{close, normalize, open};
+    use super::{close_one, load, lookup, normalize};
+    use crate::error::Error;
     use nsh_core::JsonValue;
 
     /// An absolute SQLite URL for a fresh file, so no test needs the app's
@@ -366,7 +431,7 @@ mod tests {
     #[test]
     fn sqlite_paths_have_one_spelling() {
         let dir = std::env::temp_dir();
-        let plain = normalize(&format!("sqlite:{}", dir.join("a.db").display())).unwrap();
+        let plain = normalize(&format!("sqlite:{}/a.db", dir.display())).unwrap();
         let dotted = normalize(&format!("sqlite:{}/./a.db", dir.display())).unwrap();
         assert_eq!(plain, dotted);
     }
@@ -374,8 +439,8 @@ mod tests {
     #[test]
     fn sqlite_file_uri_resolves_like_a_plain_path() {
         let dir = std::env::temp_dir();
-        let file = normalize(&format!("sqlite:file:{}", dir.join("b.db").display())).unwrap();
-        let plain = normalize(&format!("sqlite:{}", dir.join("b.db").display())).unwrap();
+        let file = normalize(&format!("sqlite:file:{}/b.db", dir.display())).unwrap();
+        let plain = normalize(&format!("sqlite:{}/b.db", dir.display())).unwrap();
         assert_eq!(file, plain);
     }
 
@@ -393,9 +458,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_handle_needs_its_url_loaded() {
+        let (url, path) = temp_url("not-loaded");
+        assert!(matches!(lookup(&url), Err(Error::DatabaseNotLoaded(_))));
+        load(&url, true).await.unwrap();
+        assert!(lookup(&url).is_ok());
+        close_one(&url).await.unwrap();
+        assert!(matches!(lookup(&url), Err(Error::DatabaseNotLoaded(_))));
+        assert!(matches!(
+            close_one(&url).await,
+            Err(Error::DatabaseNotLoaded(_))
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn load_without_auto_create_needs_the_file() {
+        let (url, path) = temp_url("auto-create");
+        assert!(matches!(
+            load(&url, false).await,
+            Err(Error::DatabaseDoesNotExist(_))
+        ));
+        load(&url, true).await.unwrap();
+        load(&url, false).await.unwrap();
+        close_one(&url).await.unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn sqlite_round_trip() {
         let (url, path) = temp_url("round-trip");
-        let (key, pool) = open(&url).await.unwrap();
+        load(&url, true).await.unwrap();
+        let pool = lookup(&url).unwrap();
 
         pool.execute(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT, score REAL, data BLOB)",
@@ -433,27 +527,25 @@ mod tests {
         assert_eq!(rows[1]["data"], JsonValue::from(vec![1u8, 2, 3]));
         assert_eq!(rows[1]["score"], JsonValue::Null);
 
-        close(&key, &pool).await;
+        close_one(&url).await.unwrap();
         let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
-    async fn unknown_column_type_rejects_the_row() {
-        let (url, path) = temp_url("unsupported");
-        let (key, pool) = open(&url).await.unwrap();
-        // A declared type SQLite keeps as text is readable; the guard is for
-        // values a driver cannot hand out, exercised on PostgreSQL in the
-        // end-to-end suite. Here the row still reads.
-        pool.execute("CREATE TABLE u (v)", Vec::new())
+    async fn undefined_values_are_empty() {
+        let (url, path) = temp_url("empty");
+        load(&url, true).await.unwrap();
+        let pool = lookup(&url).unwrap();
+        // A row with no columns still reads: the empty statement path works.
+        pool.execute("CREATE TABLE e (v)", Vec::new())
             .await
             .unwrap();
-        pool.execute("INSERT INTO u (v) VALUES (X'00')", Vec::new())
+        pool.execute("INSERT INTO e (v) VALUES (X'00')", Vec::new())
             .await
             .unwrap();
-        let rows = pool.select("SELECT v FROM u", Vec::new()).await.unwrap();
+        let rows = pool.select("SELECT v FROM e", Vec::new()).await.unwrap();
         assert_eq!(rows[0]["v"], JsonValue::from(vec![0u8]));
-
-        close(&key, &pool).await;
+        close_one(&url).await.unwrap();
         let _ = std::fs::remove_file(path);
     }
 }

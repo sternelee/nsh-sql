@@ -19,6 +19,15 @@ pub(crate) enum Error {
     /// A relative SQLite path, but the app has no data directory.
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     NoDataDir,
+    /// A handle's URL that `Database.load` never opened.
+    DatabaseNotLoaded(String),
+    /// The database does not exist and `Database.load` was told not to
+    /// create it.
+    #[cfg_attr(
+        not(any(feature = "sqlite", feature = "mysql", feature = "postgres")),
+        allow(dead_code)
+    )]
+    DatabaseDoesNotExist(String),
     /// The SQLite file's folder could not be made.
     Io(std::io::Error),
     /// sqlx failed: connecting, preparing, executing or decoding a row.
@@ -68,6 +77,13 @@ impl fmt::Display for Error {
                 f,
                 "a relative SQLite path needs the app's data directory, which this app has none of; use an absolute path"
             ),
+            Error::DatabaseNotLoaded(url) => write!(
+                f,
+                "database `{url}` is not loaded: call `Database.load` first"
+            ),
+            Error::DatabaseDoesNotExist(url) => {
+                write!(f, "database {url} does not exist")
+            }
             Error::Io(e) => write!(f, "the SQLite file's folder could not be made: {e}"),
             #[cfg(not(target_arch = "wasm32"))]
             Error::Sqlx(e) => write!(f, "{e}"),
@@ -128,7 +144,7 @@ impl From<Error> for JsError {
 /// A connection URL with the credentials in its authority masked, so an
 /// error message can name the connection.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn redact(url: &str) -> String {
+pub(crate) fn redact(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
